@@ -62,6 +62,8 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
   const [file, setFile] = useState<File | null>(null);
   const [previewVideo, setPreviewVideo] = useState('');
   const [step, setStep] = useState<'edit' | 'preview'>('edit');
+  const [publishedId, setPublishedId] = useState('');
+  const [shareNotice, setShareNotice] = useState('');
   const [nonce] = useState(() => idea ? BigInt(idea.nonce) : randomNonce());
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -92,7 +94,7 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
       if (completed) writeIdea({ ...completed, campaignId });
       sessionStorage.removeItem(ideaId ? `${draftKey}:${ideaId}` : draftKey);
     } catch { /* The campaign still exists if browser storage is disabled. */ }
-    window.location.assign(campaignUrl(campaignId));
+    setPublishedId(campaignId);
   };
 
   useEffect(() => {
@@ -204,6 +206,26 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
   const busyOrPending = !!busy || !!pending;
   const formAlert = error && <div className="notice notice-error" role="alert"><CircleAlert size={17} aria-hidden="true" />{error}</div>;
   const publicationAlert = (busy || pending) && <div className="notice" role="status">{busy || 'Comprobando la publicación en Solana…'} {pending && <a href={explorer('tx', pending.signature)} target="_blank" rel="noreferrer">Ver firma</a>}</div>;
+  const publishBlock = !address ? 'Conecta tu wallet de Devnet para publicar.'
+    : !file ? 'Vuelve al borrador y adjunta el video MP4.'
+      : !wallet?.signMessage ? 'Usa una wallet que permita autorizar la carga firmando un mensaje.'
+        : !network ? networkMessage || 'Esperando la conexión con Devnet. Vuelve a cargar si la conexión no se recupera.' : '';
+  if (publishedId) {
+    const path = campaignUrl(publishedId);
+    const url = new URL(path, window.location.origin).href;
+    return <main className="page creator-page" id="contenido">
+      <div className="page-intro"><h1>Campaña publicada</h1><p>Comparte la ficha para que otras personas conozcan tu propuesta y puedan aportar.</p></div>
+      <div className="editor-controls">
+        <a className="button button-primary" href={path}>Ver campaña publicada <ArrowRight size={17} aria-hidden="true" /></a>
+        <button className="button button-secondary" type="button" onClick={async () => {
+          try { await navigator.clipboard.writeText(url); setShareNotice('Enlace copiado.'); }
+          catch { setShareNotice('Copia el enlace que aparece debajo.'); }
+        }}>Copiar enlace</button>
+      </div>
+      <label className="field">Enlace de la campaña<input readOnly value={url} onFocus={(event) => event.currentTarget.select()} /></label>
+      <p role="status">{shareNotice}</p>
+    </main>;
+  }
   return (
     <main className="page creator-page" id="contenido">
       <div className="page-intro">
@@ -262,7 +284,7 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
               <div><dt>Meta de financiamiento</dt><dd>{token(amounts[0])} + {token(amounts[1])} = {token(target)} tokens de prueba</dd></div>
             </dl>
             {formAlert}{publicationAlert}
-            <div className="editor-controls"><button className="button button-primary" type="submit" disabled={busyOrPending}>Previsualizar <ArrowRight size={17} aria-hidden="true" /></button></div>
+            <div className="editor-controls"><button className="button button-primary" type="submit" disabled={busyOrPending}>Revisar antes de publicar <ArrowRight size={17} aria-hidden="true" /></button></div>
           </form>
         ) : (
           <section className="preview-panel" aria-label="Vista previa de la campaña">
@@ -286,7 +308,7 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
               {!address ? <button className="button button-primary" type="button" onClick={connect}><Wallet size={17} aria-hidden="true" />Conectar wallet</button>
                 : <button className="button button-primary" type="button" onClick={() => { void publish(); }} disabled={busyOrPending || !network || !file || !wallet?.signMessage}>Publicar en Devnet <ArrowRight size={17} aria-hidden="true" /></button>}
             </div>
-            {address && !wallet?.signMessage && <p className="field-help">Usa una wallet que permita autorizar la carga firmando un mensaje.</p>}
+            {!busyOrPending && publishBlock && <p className="field-help">{publishBlock}</p>}
           </section>
         )}
         <aside className="creator-summary" aria-label="Resumen del borrador">

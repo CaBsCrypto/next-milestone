@@ -1,7 +1,16 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
+  "redirects": [
+    {
+      "source": "/",
+      "has": [{ "type": "host", "value": "nextmilestone.browns.studio" }],
+      "destination": "/demo",
+      "permanent": false
+    }
+  ],
   "rewrites": [
+    { "source": "/demo", "destination": "/index.html" },
     { "source": "/piloto", "destination": "/index.html" },
     { "source": "/crear", "destination": "/index.html" },
     { "source": "/ideas", "destination": "/index.html" },

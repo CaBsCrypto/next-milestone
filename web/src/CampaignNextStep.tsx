@@ -90,6 +90,7 @@ export function CampaignNextStep({ progress, proposal, now, contributionAvailabl
       {deadline && <div><dt>{action === 'collect' ? 'Cierre' : 'Plazo del paso'}</dt><dd><time dateTime={new Date(deadline * 1000).toISOString()}>{formatDeadline(deadline)}</time></dd></div>}
     </dl>}
     {actionLink ? <a href="#participacion" className="inline-link">{label} <ArrowDownRight size={14} aria-hidden="true" /></a>
-      : action === 'complete' && <a href="#hitos" className="inline-link">Ver hitos y comprobantes <ArrowDownRight size={14} aria-hidden="true" /></a>}
+      : action === 'complete' ? <a href="#hitos" className="inline-link">Ver hitos y comprobantes <ArrowDownRight size={14} aria-hidden="true" /></a>
+        : action === 'refunded' && <a href="#movimientos" className="inline-link">Ver comprobantes de devolución <ArrowDownRight size={14} aria-hidden="true" /></a>}
   </section>;
 }

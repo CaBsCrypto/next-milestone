@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { FileVideo2 } from 'lucide-react';
-import { evidenceLink, formatDeadline, selectVideo, token, type Milestone, type Progress } from './campaign';
+import { formatDeadline, selectVideo, token, type Milestone, type Progress } from './campaign';
 import { explainError, type Action, type BrowserWallet } from './solana';
 import { storeMilestoneEvidence, uploadMilestoneVideo } from './uploads';
 
@@ -16,9 +16,10 @@ type ActionsProps = {
   busy: boolean;
   allowContribution: boolean;
   execute: (action: Action) => Promise<void>;
+  showEvidence: (index: number) => void;
 };
 
-export function WalletActions({ progress, address, wallet, campaignId, now, busy, allowContribution, execute }: ActionsProps) {
+export function WalletActions({ progress, address, wallet, campaignId, now, busy, allowContribution, execute, showEvidence }: ActionsProps) {
   const [amount, setAmount] = useState('');
   const role = address === progress.creator ? 'Equipo creador' : address === progress.reviewer ? 'Revisor'
     : address === progress.arbitrator ? 'Árbitro' : progress.walletContribution ? 'Aportante' : 'Visitante';
@@ -36,7 +37,7 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
         {canFinalize ? <button className={primary} type="button" disabled={busy} onClick={() => submit({ kind: 'finalize' })}>{remainder === 0n ? 'Activar primer hito' : 'Finalizar recaudación'}</button>
           : allowContribution ? <form onSubmit={(event) => { event.preventDefault(); if (!busy && validAmount) submit({ kind: 'contribute', amount: parsed }); }}>
             <label className="field">Aporte en tokens de prueba<input inputMode="numeric" pattern="[0-9]+" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={20} required /></label>
-            <p className="field-help">Faltan {token(remainder)} tokens para la meta.</p>
+            <p className="field-help">Faltan {token(remainder)} tokens para la meta. Si vence el plazo sin alcanzarla, podrás reclamar tu aporte con esta wallet.</p>
             {progress.walletBalance !== undefined && <p className="field-help">Saldo de tu wallet {token(progress.walletBalance)} tokens de prueba.</p>}
             {progress.walletBalance === undefined && <p className="field-help" role="status">Saldo sin verificar. Usa Actualizar estado antes de firmar.</p>}
             {parsed > remainder && <p className="field-help">El aporte supera lo que falta para la meta.</p>}
@@ -54,7 +55,7 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
       <div className="wallet-fields">
         {label}
         {!contribution ? <p>Conecta la wallet desde la que aportaste para reclamar tu devolución.</p>
-          : contribution.claimed ? <p>La devolución de esta wallet ya fue reclamada.</p>
+          : contribution.claimed ? <p><strong>Ya reclamado.</strong> Consulta el comprobante en <a className="inline-link" href="#movimientos">Movimientos en Solana</a>.</p>
           : <><p>Puedes recuperar {token(refund)} tokens de prueba.</p><button className={primary} type="button" disabled={busy} onClick={() => submit({ kind: 'refund' })}>Reclamar devolución</button></>}
       </div>
     );
@@ -63,7 +64,6 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
   const milestone = progress.milestones[progress.activeMilestone];
   const { index, status, deadline, evidenceVersion } = milestone;
   const expired = deadline > 0 && now >= deadline;
-  const link = evidenceLink(milestone.evidenceUri);
   return (
     <div className="wallet-fields">
       {label}
@@ -72,7 +72,8 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
         : (status === 'executing' || status === 'grace') && role === 'Equipo creador' ? <EvidenceForm key={`${index}-${status}-${evidenceVersion}`} wallet={wallet} campaignId={campaignId} progress={progress} milestone={milestone} busy={busy} execute={execute} />
         : status === 'review' && role === 'Revisor' ? <div className="action-stack">
           <p className="field-help">Evidencia v{evidenceVersion} · Hito {index + 1} · {token(milestone.amount)} tokens</p>
-          {link && <a href={link} className="inline-link" target="_blank" rel="noreferrer">Consultar evidencia registrada</a>}
+          <p className="field-help">{progress.arbitrator ? 'Tu aprobación abre el plazo de objeciones.' : 'Si apruebas, la bóveda libera este importe al equipo.'}</p>
+          <button type="button" className="text-button" onClick={() => showEvidence(index)}>Ir a la evidencia del hito</button>
           <button className={primary} type="button" disabled={busy} onClick={() => submit(progress.arbitrator
             ? { kind: 'review', index, version: evidenceVersion, decision: 'approve' }
             : { kind: 'approveAndRelease', index, version: evidenceVersion })}>{progress.arbitrator ? 'Aprobar evidencia' : 'Aprobar y liberar'}</button>
@@ -80,6 +81,9 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
         </div>
         : status === 'objection' && !!progress.walletContribution && !milestone.disputeOpened ? <button className={secondary} type="button" disabled={busy} onClick={() => submit({ kind: 'object', index })}>Objetar el hito</button>
         : status === 'resolving' && role === 'Árbitro' ? <div className="action-stack">
+          <p className="field-help">Revisa la evidencia y decide cómo resolver la objeción. Tu decisión queda registrada en Solana.</p>
+          <button type="button" className="text-button" onClick={() => showEvidence(index)}>Ir a la evidencia del hito</button>
+          <p className="field-help">Puedes autorizar el pago, dar un plazo para corregir o cancelar y habilitar la devolución del saldo pendiente.</p>
           <button className={primary} type="button" disabled={busy} onClick={() => submit({ kind: 'resolve', index, version: evidenceVersion, decision: 'release' })}>Autorizar el pago</button>
           {!milestone.graceUsed && <button className={secondary} type="button" disabled={busy} onClick={() => submit({ kind: 'resolve', index, version: evidenceVersion, decision: 'requestGrace' })}>Pedir subsanación</button>}
           <button className={secondary} type="button" disabled={busy} onClick={() => submit({ kind: 'resolve', index, version: evidenceVersion, decision: 'cancel' })}>Cancelar y habilitar devoluciones</button>
