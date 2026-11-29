@@ -5,6 +5,7 @@ import type { CampaignProposal } from '../shared/proposal';
 import { campaignUrl, explorer, formatDeadline, selectVideo, token } from './campaign';
 import { createCampaign, createClient, deriveCampaign, explainError, isPendingSignature, readPendingSignature, type BrowserWallet, type Network, type PendingSignature } from './solana';
 import { storeCampaignProposal, uploadCampaignVideo } from './uploads';
+import { readIdea, writeIdea } from './ideas';
 
 type DraftMilestone = { title: string; deliverable: string; criteria: string; amount: string };
 type Draft = {
@@ -16,7 +17,7 @@ type Draft = {
   deliveryDays: string;
   milestones: [DraftMilestone, DraftMilestone];
 };
-type PendingPublication = PendingSignature & { campaignId: string };
+type PendingPublication = PendingSignature & { campaignId: string; ideaId?: string };
 type CreatorProps = { network: Network | null; networkMessage: string; address: string; wallet: BrowserWallet | null; connect: () => void };
 
 const draftKey = 'next-milestone:creator-draft';
@@ -26,17 +27,20 @@ const deadlineDefault = () => {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 };
 
-function readDraft(): Draft {
+function readDraft(ideaId: string | null): Draft {
   const milestone = { title: '', deliverable: '', criteria: '', amount: '' };
   const blank: Draft = { title: '', team: '', speech: '', reviewer: '', fundingDeadline: deadlineDefault(), deliveryDays: '7', milestones: [{ ...milestone }, { ...milestone }] };
+  const idea = readIdea(ideaId);
+  const initial = idea ? { ...blank, title: idea.title, speech: [idea.problem, idea.audience, idea.solution].filter(Boolean).join('\n\n'),
+    milestones: idea.milestones } : blank;
   try {
-    const data = JSON.parse(sessionStorage.getItem(draftKey) ?? 'null') as Draft | null;
+    const data = JSON.parse(sessionStorage.getItem(idea ? `${draftKey}:${idea.id}` : draftKey) ?? 'null') as Draft | null;
     if (!data || typeof data.title !== 'string' || typeof data.team !== 'string' || typeof data.speech !== 'string'
       || typeof data.reviewer !== 'string' || typeof data.fundingDeadline !== 'string' || typeof data.deliveryDays !== 'string'
-      || data.milestones?.length !== 2 || !data.milestones.every((entry) => entry && Object.keys(milestone).every((key) => typeof entry[key as keyof DraftMilestone] === 'string'))) return blank;
+      || data.milestones?.length !== 2 || !data.milestones.every((entry) => entry && Object.keys(milestone).every((key) => typeof entry[key as keyof DraftMilestone] === 'string'))) return initial;
     return data;
   } catch {
-    return blank;
+    return initial;
   }
 }
 
@@ -53,11 +57,12 @@ const parseAmount = (value: string) => /^\d{1,20}$/.test(value) ? BigInt(value) 
 const randomNonce = () => crypto.getRandomValues(new BigUint64Array(1))[0];
 
 export function Creator({ network, networkMessage, address, wallet, connect }: CreatorProps) {
-  const [draft, setDraft] = useState(readDraft);
+  const [idea] = useState(() => readIdea(new URLSearchParams(window.location.search).get('idea')));
+  const [draft, setDraft] = useState(() => readDraft(idea?.id ?? null));
   const [file, setFile] = useState<File | null>(null);
   const [previewVideo, setPreviewVideo] = useState('');
   const [step, setStep] = useState<'edit' | 'preview'>('edit');
-  const [nonce] = useState(randomNonce);
+  const [nonce] = useState(() => idea ? BigInt(idea.nonce) : randomNonce());
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState<PendingPublication | null>(null);
@@ -67,8 +72,8 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
   const fundingDeadline = Math.floor(new Date(draft.fundingDeadline).getTime() / 1000);
 
   useEffect(() => {
-    try { sessionStorage.setItem(draftKey, JSON.stringify(draft)); } catch { /* Draft remains open in this tab. */ }
-  }, [draft]);
+    try { sessionStorage.setItem(idea ? `${draftKey}:${idea.id}` : draftKey, JSON.stringify(draft)); } catch { /* Draft remains open in this tab. */ }
+  }, [draft, idea]);
 
   useEffect(() => {
     setPending(address ? readPublication(address) : null);
@@ -81,8 +86,12 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  const finish = (campaignId: string) => {
-    try { sessionStorage.removeItem(draftKey); } catch { /* Storage can be disabled. */ }
+  const finish = (campaignId: string, ideaId?: string) => {
+    try {
+      const completed = readIdea(ideaId ?? null);
+      if (completed) writeIdea({ ...completed, campaignId });
+      sessionStorage.removeItem(ideaId ? `${draftKey}:${ideaId}` : draftKey);
+    } catch { /* The campaign still exists if browser storage is disabled. */ }
     window.location.assign(campaignUrl(campaignId));
   };
 
@@ -95,7 +104,7 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
         if (!active || state === 'pending') return;
         try { sessionStorage.removeItem(`next-milestone:publish:${address}`); } catch { /* Storage can be disabled. */ }
         setPending(null);
-        if (state === 'confirmed') finish(pending.campaignId);
+        if (state === 'confirmed') finish(pending.campaignId, pending.ideaId);
         else setError(state === 'expired' ? 'La firma venció. Revisa la propuesta y vuelve a publicar.' : 'Solana rechazó la publicación. Revisa la propuesta y el saldo de tu wallet.');
       } catch {
         // An unresolved signature must be checked before another publication.
@@ -145,6 +154,8 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
 
   async function publish() {
     if (!wallet || !network || !address || !file || busy || pending) return;
+    const previous = readIdea(idea?.id ?? null)?.campaignId;
+    if (previous) { window.location.assign(campaignUrl(previous)); return; }
     const invalid = validate(true);
     setError(invalid);
     if (invalid) return;
@@ -177,12 +188,12 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
         reviewer: proposal.reviewer, proposal: record,
       }, (entry) => {
         setBusy('Esperando confirmación de Solana…');
-        const saved = { campaignId, ...entry };
+        const saved = { campaignId, ...entry, ideaId: idea?.id };
         setPending(saved);
         try { sessionStorage.setItem(`next-milestone:publish:${address}`, JSON.stringify(saved)); } catch { /* This tab still tracks the signature. */ }
       });
       try { sessionStorage.removeItem(`next-milestone:publish:${address}`); } catch { /* Storage can be disabled. */ }
-      finish(published);
+      finish(published, idea?.id);
     } catch (failure) {
       setError(explainError(failure));
     } finally {
@@ -197,6 +208,7 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
     <main className="page creator-page" id="contenido">
       <div className="page-intro">
         <a className="back-link" href="/"><ArrowLeft size={17} aria-hidden="true" />Inicio</a>
+        <a href="/piloto" className="inline-link">Preparar wallets del piloto</a>
         <h1>{step === 'preview' ? 'Revisa tu campaña' : 'Crea tu campaña'}</h1>
         <p>{step === 'preview' ? 'Así podrán conocer tu propuesta las personas que reciban el enlace.' : 'Presenta tu proyecto y define qué vas a entregar con los aportes.'}</p>
       </div>
@@ -244,6 +256,11 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
               <label className="field">Wallet del revisor<input value={draft.reviewer} onChange={(event) => update('reviewer', event.target.value)} maxLength={44} spellCheck={false} placeholder="Dirección de Solana" required /></label>
               <p className="field-help">El plazo de entrega comienza cuando se activa cada hito. El revisor usa su propia wallet para aprobar las entregas.</p>
             </fieldset>
+            <dl className="campaign-next-facts">
+              <div><dt>Wallet revisora</dt><dd className="pilot-address">{draft.reviewer.trim()}</dd></div>
+              <div><dt>Cierre de recaudación</dt><dd>{formatDeadline(fundingDeadline)}</dd></div>
+              <div><dt>Meta de financiamiento</dt><dd>{token(amounts[0])} + {token(amounts[1])} = {token(target)} tokens de prueba</dd></div>
+            </dl>
             {formAlert}{publicationAlert}
             <div className="editor-controls"><button className="button button-primary" type="submit" disabled={busyOrPending}>Previsualizar <ArrowRight size={17} aria-hidden="true" /></button></div>
           </form>
@@ -257,6 +274,11 @@ export function Creator({ network, networkMessage, address, wallet, connect }: C
             <ol className="preview-milestones">{draft.milestones.map((milestone, index) => (
               <li key={index}><div className="preview-milestone-title"><h3>{milestone.title}</h3><strong>{token(amounts[index])} tokens</strong></div><p>{milestone.deliverable}</p><p><strong>Criterio</strong> {milestone.criteria}</p></li>
             ))}</ol>
+            <dl className="campaign-next-facts">
+              <div><dt>Wallet revisora</dt><dd className="pilot-address">{draft.reviewer.trim()}</dd></div>
+              <div><dt>Cierre de recaudación</dt><dd>{formatDeadline(fundingDeadline)}</dd></div>
+              <div><dt>Meta de financiamiento</dt><dd>{token(amounts[0])} + {token(amounts[1])} = {token(target)} tokens de prueba</dd></div>
+            </dl>
             {formAlert}{publicationAlert}
             {file && <p className="field-help">El video se guarda como archivo público al iniciar la publicación.</p>}
             <div className="editor-controls">

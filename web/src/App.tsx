@@ -1,29 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ArrowDown, ArrowDownLeft, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, Check, CircleAlert, Clapperboard,
-  ExternalLink, Link2, LockKeyhole, Plus, RefreshCw, Wallet,
+  ArrowDown, ArrowDownLeft, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUpRight, BadgeCheck, Check, CircleAlert,
+  ExternalLink, FileCheck2, Link2, Megaphone, Plus, RefreshCw, Wallet,
 } from 'lucide-react';
 import type { CampaignProposal } from '../shared/proposal';
 import type { MilestoneEvidence } from '../shared/evidence';
-import { campaignUrl, evidenceLink, explorer, formatDeadline, shortAddress, token, type Activity, type Milestone, type Progress } from './campaign';
+import { CampaignFlow } from './CampaignFlow';
+import { CampaignNextStep } from './CampaignNextStep';
+import { Catalog } from './Catalog';
+import { campaignUrl, evidenceLink, exampleCampaign, explorer, formatDeadline, shortAddress, token, type Activity, type Milestone, type Progress } from './campaign';
 import { Creator } from './Creator';
+import { EvidenceText } from './EvidenceText';
+import { Forecast } from './Forecast';
+import { IdeasWorkspace } from './IdeasWorkspace';
+import { Portfolio } from './Portfolio';
+import { Pilot } from './Pilot';
+import { campaignDisplayStatus, refundedLabel } from './nextAction';
 import {
-  createClient, explainError, isPendingSignature, loadNetwork, readActivity, readEvidence, readPendingSignature, readProgress, readProposal, sendAction,
+  createClient, explainError, isPendingSignature, loadNetwork, readActivity, readCampaignMilestoneReceipts, readEvidence, readPendingSignature, readProgress, readProposal, sendAction,
   type Action, type BrowserWallet, type Client, type Network, type PendingSignature,
 } from './solana';
 import { WalletActions } from './WalletActions';
 
-type Route = { page: 'home' | 'create' | 'missing' } | { page: 'campaign'; address: string };
+type Route = { page: 'home' | 'create' | 'ideas' | 'pilot' | 'catalog' | 'missing' } | { page: 'campaign'; address: string } | { page: 'portfolio'; owner?: string };
 type Notice = { text: string; tone: 'pending' | 'success' | 'error'; signature?: string };
+type HistoryRequest = 'recent' | 'older';
 
 const statusLabels: Record<string, string> = {
   funding: 'Recaudando', active: 'En ejecución', refunding: 'En reembolso', completed: 'Completada',
+  refunded: refundedLabel,
   pending: 'Pendiente', executing: 'En ejecución', review: 'En revisión', objection: 'En objeciones', resolving: 'En disputa',
   grace: 'En subsanación', payable: 'Listo para pagar', paid: 'Pagado', cancelled: 'Cancelado',
 };
 
 const movementKinds = {
+  publication: { label: 'Campaña publicada', icon: Megaphone, prefix: '', tone: 'update' },
   contribution: { label: 'Aporte recibido', icon: ArrowDownLeft, prefix: '+', tone: 'in' },
+  evidence: { label: 'Evidencia entregada', icon: FileCheck2, prefix: '', tone: 'update' },
+  approval: { label: 'Hito aprobado', icon: BadgeCheck, prefix: '', tone: 'in' },
   release: { label: 'Pago al equipo', icon: ArrowUpRight, prefix: '−', tone: 'out' },
   refund: { label: 'Devolución reclamada', icon: ArrowLeftRight, prefix: '−', tone: 'refund' },
 };
@@ -32,7 +46,13 @@ const protocolMessage = 'La publicación en Devnet estará disponible cuando se 
 
 function getRoute(): Route {
   const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/piloto') return { page: 'pilot' };
   if (path === '/crear') return { page: 'create' };
+  if (path === '/ideas') return { page: 'ideas' };
+  if (path === '/campanas') return { page: 'catalog' };
+  if (path === '/portafolio') return { page: 'portfolio' };
+  const owner = /^\/portafolio\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path)?.[1];
+  if (owner) return { page: 'portfolio', owner };
   const campaign = /^\/campanas\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(path)?.[1];
   if (campaign) return { page: 'campaign', address: campaign };
   return { page: path === '/' ? 'home' : 'missing' };
@@ -88,15 +108,17 @@ function useWallet() {
 export function App() {
   const route = getRoute();
   const wallet = useWallet();
-  const needsNetwork = route.page === 'create' || route.page === 'campaign';
+  const needsNetwork = route.page === 'pilot' || route.page === 'create' || route.page === 'campaign' || route.page === 'catalog' || route.page === 'portfolio' && !!route.owner;
   const [network, setNetwork] = useState<Network | null>(null);
   const [loading, setLoading] = useState(needsNetwork);
   const [loadError, setLoadError] = useState('');
+  const [networkRetry, setNetworkRetry] = useState(0);
 
   useEffect(() => {
     if (!needsNetwork) return;
     let active = true;
     setLoading(true);
+    setLoadError('');
     void loadNetwork().then((data) => {
       if (active) setNetwork(data);
     }).catch((failure) => {
@@ -105,16 +127,29 @@ export function App() {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [needsNetwork]);
+  }, [needsNetwork, networkRetry]);
 
   useEffect(() => {
-    document.title = route.page === 'create' ? 'Crea tu campaña | Next Milestone' : 'Next Milestone | Crowdfunding por hitos';
+    const titles: Partial<Record<Route['page'], string>> = { create: 'Crea tu campaña', ideas: 'Mis ideas', portfolio: 'Portafolio', catalog: 'Explorar campañas' };
+    const title = titles[route.page];
+    document.title = title ? `${title} | Next Milestone` : 'Next Milestone | Crowdfunding por hitos';
   }, [route.page]);
 
   const networkMessage = loadError || (!network && !loading ? protocolMessage : '');
   const connect = () => { void wallet.toggle(); };
   let screen: ReactNode;
   if (route.page === 'create') screen = <Creator network={network} networkMessage={networkMessage} address={wallet.address} wallet={wallet.provider} connect={connect} />;
+  else if (route.page === 'pilot') screen = <Pilot network={network} message={networkMessage} />;
+  else if (route.page === 'ideas') screen = <IdeasWorkspace address={wallet.address} />;
+  else if (route.page === 'catalog') screen = network ? <Catalog network={network} />
+    : <main className="page workspace-page" id="contenido">
+      <h1>Explorar campañas</h1>
+      <p role={loading ? 'status' : 'alert'}>{loading ? 'Conectando con Devnet…' : networkMessage}</p>
+      {!loading && <button type="button" className="button button-secondary" onClick={() => setNetworkRetry((n) => n + 1)}>Reintentar consulta</button>}
+    </main>;
+  else if (route.page === 'portfolio') screen = route.owner && !network && !loading
+    ? <PageMessage title="Portafolio en Solana Devnet" text={networkMessage} />
+    : <Portfolio owner={route.owner} address={wallet.address} network={network} connect={connect} />;
   else if (route.page === 'campaign') screen = network
     ? <CampaignPage key={route.address} network={network} id={route.address} address={wallet.address} wallet={wallet.provider} connect={connect} />
     : <PageMessage title={loading ? 'Cargando campaña' : 'Campaña en Solana Devnet'} text={loading ? 'Consultando la configuración de la red.' : networkMessage} />;
@@ -127,7 +162,13 @@ export function App() {
       <header className="site-header">
         <div className="header-inner">
           <a className="brand" href="/" aria-label="Inicio de Next Milestone"><img src="/favicon.svg" width="36" height="36" alt="" /><span>Next<span className="brand-accent">Milestone</span></span></a>
-          <nav className="main-nav" aria-label="Principal"><a href="/#como-funciona">Cómo funciona</a><a href="/crear" aria-current={route.page === 'create' ? 'page' : undefined}>Crear campaña</a></nav>
+          <nav className="main-nav" aria-label="Principal">
+            <a href="/#como-funciona">Cómo funciona</a>
+            <a href="/campanas" aria-current={route.page === 'catalog' ? 'page' : undefined}>Explorar campañas</a>
+            <a href="/ideas" aria-current={route.page === 'ideas' ? 'page' : undefined}>Mis ideas</a>
+            <a href="/crear" aria-current={route.page === 'create' ? 'page' : undefined}>Crear campaña</a>
+            <a href={wallet.address ? `/portafolio/${wallet.address}` : '/portafolio'} aria-current={route.page === 'portfolio' ? 'page' : undefined}>Portafolio</a>
+          </nav>
           <div className="header-controls"><span className="network"><span />Solana Devnet</span><button className="button button-wallet" type="button" onClick={connect} disabled={wallet.busy} aria-label={wallet.address ? `Desconectar wallet ${wallet.address}` : 'Conectar wallet'}><Wallet size={16} aria-hidden="true" />{wallet.address ? shortAddress(wallet.address) : 'Conectar wallet'}</button></div>
         </div>
       </header>
@@ -138,12 +179,6 @@ export function App() {
   );
 }
 
-const steps = [
-  { title: 'Presenta tu proyecto', text: 'Comparte tu video, tu speech y lo que entregarás.', icon: Clapperboard },
-  { title: 'Reúne la meta', text: 'Los aportes se guardan en una bóveda en Solana.', icon: LockKeyhole },
-  { title: 'Entrega y cobra', text: 'Al aprobar cada entrega, el programa libera ese pago.', icon: Check },
-];
-
 function Home() {
   return (
     <main className="page home-page" id="contenido">
@@ -152,14 +187,12 @@ function Home() {
           <span className="product-caption"><span />Crowdfunding en Solana</span>
           <h1>Financia tu proyecto por hitos.</h1>
           <p>Publica lo que quieres construir, reúne aportes de varias personas y cobra a medida que entregas lo comprometido.</p>
-          <a href="/crear" className="button button-primary hero-cta"><Plus size={20} aria-hidden="true" />Crear campaña<ArrowRight className="cta-arrow" size={19} aria-hidden="true" /></a>
+          <div className="hero-actions">
+            <a href="/crear" className="button button-primary hero-cta"><Plus size={20} aria-hidden="true" />Crear campaña<ArrowRight className="cta-arrow" size={19} aria-hidden="true" /></a>
+            <a href={`${campaignUrl(exampleCampaign)}#hitos`} className="button button-secondary hero-cta">Ver campaña de ejemplo <ArrowUpRight size={17} aria-hidden="true" /></a>
+          </div>
         </div>
-        <section className="flow-panel" id="como-funciona" aria-labelledby="flow-title">
-          <div className="flow-heading"><div className="flow-emblem"><LockKeyhole size={21} aria-hidden="true" /></div><h2 id="flow-title">De la propuesta al pago</h2></div>
-          <ol className="flow-steps">{steps.map(({ title, text, icon: Icon }, index) => (
-            <li key={title}><span className={`flow-icon flow-icon-${index}`}><Icon size={20} strokeWidth={1.9} aria-hidden="true" /></span><div><h3>{title}</h3><p>{text}</p></div></li>
-          ))}</ol>
-        </section>
+        <CampaignFlow />
       </section>
       <section className="home-rule" aria-labelledby="home-rule-title">
         <div><div className="home-rule-icon"><ArrowDown size={19} aria-hidden="true" /></div><h2 id="home-rule-title">Cada hito tiene un compromiso claro.</h2></div>
@@ -183,7 +216,10 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState('');
   const [proposalError, setProposalError] = useState('');
-  const [historyError, setHistoryError] = useState('');
+  const [historyError, setHistoryError] = useState<HistoryRequest | null>(null);
+  const [historyLoading, setHistoryLoading] = useState<HistoryRequest | null>(null);
+  const [historyChecked, setHistoryChecked] = useState(false);
+  const [hasOlderMovements, setHasOlderMovements] = useState(false);
   const [readFor, setReadFor] = useState('');
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(() => loadPending(id));
@@ -191,8 +227,49 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
   const [copied, setCopied] = useState(false);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const fetchSequence = useRef(0);
+  const historyInFlight = useRef(false);
+  const historyCursor = useRef<{ newest?: string; older?: string }>({});
+  const initialHash = useRef(window.location.hash);
+  const campaignVisible = progress !== null;
   const position = useRef(address);
   position.current = address;
+
+  const loadMovements = useCallback(async (request: HistoryRequest = 'recent') => {
+    const { newest, older } = historyCursor.current;
+    if (!client || historyInFlight.current || request === 'older' && !older) return;
+    historyInFlight.current = true;
+    setHistoryLoading(request);
+    try {
+      if (request === 'older') {
+        const page = await readActivity(client, { before: older });
+        historyCursor.current.older = page.nextCursor;
+        setActivities((items) => [...items, ...page.items]);
+      } else {
+        const first = await readActivity(client, { until: newest });
+        const recent = [...first.items];
+        if (newest) {
+          // Catch up to the previous most recent signature, even after several pages of new activity.
+          for (let before = first.nextCursor; before;) {
+            const page = await readActivity(client, { before, until: newest });
+            recent.push(...page.items);
+            before = page.nextCursor;
+          }
+        } else {
+          historyCursor.current.older = first.nextCursor;
+        }
+        historyCursor.current.newest = first.newestSignature ?? newest;
+        if (recent.length) setActivities((items) => [...recent, ...items]);
+      }
+      setHasOlderMovements(!!historyCursor.current.older);
+      setHistoryError((previous) => previous === request ? null : previous);
+    } catch {
+      setHistoryError(request);
+    } finally {
+      historyInFlight.current = false;
+      setHistoryChecked(true);
+      setHistoryLoading(null);
+    }
+  }, [client]);
 
   const refresh = useCallback(async () => {
     if (!client) return false;
@@ -205,14 +282,10 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
       setReadFor(reader);
       setReadError('');
       const current = () => sequence === fetchSequence.current;
-      await Promise.all([
-        readProposal(client, next).then((data) => { if (current()) { setProposal(data); setProposalError(''); } }).catch((failure: unknown) => {
-          if (current()) { setProposal(null); setProposalError(explainError(failure)); }
-        }),
-        readActivity(client).then((data) => { if (current()) { setActivities(data); setHistoryError(''); } }).catch(() => {
-          if (current()) setHistoryError('Actualiza la ficha para consultar los movimientos en Solana.');
-        }),
-      ]);
+      void loadMovements();
+      await readProposal(client, next).then((data) => { if (current()) { setProposal(data); setProposalError(''); } }).catch((failure: unknown) => {
+        if (current()) { setProposal(null); setProposalError(explainError(failure)); }
+      });
       return current();
     } catch (failure) {
       if (sequence === fetchSequence.current) setReadError(explainError(failure));
@@ -220,7 +293,7 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
     } finally {
       if (sequence === fetchSequence.current) setLoading(false);
     }
-  }, [client]);
+  }, [client, loadMovements]);
 
   useEffect(() => {
     if (!client) { setLoading(false); return; }
@@ -233,6 +306,18 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
   useEffect(() => {
     if (proposal) document.title = `${proposal.title} | Next Milestone`;
   }, [proposal]);
+
+  useEffect(() => {
+    const hash = initialHash.current;
+    if (!campaignVisible || loading || !['#hitos', '#participacion', '#movimientos'].includes(hash) || window.location.hash !== hash) return;
+    const frame = window.requestAnimationFrame(() => {
+      initialHash.current = '';
+      const section = document.getElementById(hash.slice(1));
+      section?.focus({ preventScroll: true });
+      section?.scrollIntoView({ behavior: 'instant', block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [campaignVisible, loading]);
 
   const remember = useCallback((entry: PendingSignature | null) => {
     setPending(entry);
@@ -266,7 +351,7 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
     if (!client || !wallet || !address || readFor !== address || !progress || readError || busy || pending) return;
     if (action.kind === 'contribute' && (!proposal || proposalError)) return;
     setBusy(true);
-    setNotice({ text: 'Confirma la acción en tu wallet.', tone: 'pending' });
+    setNotice({ text: 'Esperando firma en tu wallet.', tone: 'pending' });
     let signature: string | undefined;
     try {
       if (action.kind === 'contribute') await readProposal(client, progress);
@@ -279,7 +364,7 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
       signature = await sendAction(client, wallet, address, progress, action, (entry) => {
         signature = entry.signature;
         remember(entry);
-        setNotice({ text: 'Esperando confirmación de Solana.', tone: 'pending', signature });
+        setNotice({ text: 'Confirmando en Solana.', tone: 'pending', signature });
       });
       if (await refresh()) remember(null);
       setNotice({ text: 'Transacción confirmada.', tone: 'success', signature });
@@ -306,20 +391,42 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
       <div className="campaign-layout">
         <div className="campaign-content">
           <section className="campaign-intro" aria-labelledby="campaign-title">
-            <Status state={progress.status} />
+            <div className="campaign-flags"><Status state={campaignDisplayStatus(progress)} />{id === exampleCampaign && <span className="status status-example">Campaña de ejemplo · Devnet</span>}</div>
             <h1 id="campaign-title">{proposal?.title || 'Campaña en Solana'}</h1>
-            {proposal?.team && <p className="byline">Por {proposal.team}</p>}
+            {proposal?.team && <p className="byline">Por {proposal.team} · <a className="inline-link" href={`/portafolio/${progress.creator}`}>Ver portafolio <ArrowUpRight size={14} aria-hidden="true" /></a></p>}
+            <CampaignNextStep progress={progress} proposal={proposal} now={now} address={readFor === address ? address : ''} contributionAvailable={!!proposal && !proposalError} />
             {video && <video className="campaign-video" src={video} controls playsInline preload="metadata" aria-label="Video de la campaña" />}
             {proposal && <p className="speech">{proposal.speech}</p>}
           </section>
-          <section className="campaign-milestones" aria-labelledby="milestones-title" id="hitos">
-            <h2 id="milestones-title">Hitos de la campaña</h2>
-            <ol className="milestone-list">{progress.milestones.map((milestone) => <MilestoneCard key={`${milestone.index}-${milestone.evidenceVersion}-${milestone.evidenceHash}`} client={client} progress={progress} milestone={milestone} details={proposal?.milestones[milestone.index]} />)}</ol>
+          <section className="wallet-card campaign-participation" id="participacion" aria-labelledby="participacion-title" tabIndex={-1}>
+            <h2 id="participacion-title">Tu participación</h2>
+            {!address || !wallet ? <><p className="field-help">Conecta una wallet de Devnet para aportar o gestionar tu participación.</p><button type="button" className="button button-primary" onClick={connect}><Wallet size={17} aria-hidden="true" />Conectar wallet</button></>
+              : readFor === address ? <WalletActions progress={progress} address={address} wallet={wallet} campaignId={id} now={now} busy={busy || !!pending || !!readError} allowContribution={!!proposal && !proposalError} execute={execute} />
+              : <p className="field-help" role="status">Actualizando la participación de tu wallet.</p>}
+            {(notice || pending) && <div className={`notice transaction-notice notice-${pending ? 'pending' : notice?.tone || 'pending'}`} role="status">{pending && notice?.tone === 'error' ? 'Comprobando la firma pendiente en Solana.' : notice?.text || 'Comprobando la firma pendiente.'} {(notice?.signature || pending?.signature) && <a href={explorer('tx', notice?.signature || pending!.signature)} target="_blank" rel="noreferrer">Ver firma</a>}</div>}
           </section>
-          <section className="movement-section" aria-labelledby="movements-title" id="movimientos">
+          <section className="campaign-milestones" aria-labelledby="milestones-title" id="hitos" tabIndex={-1}>
+            <h2 id="milestones-title">Hitos de la campaña</h2>
+            <ol className="milestone-list">{progress.milestones.map((milestone) => <MilestoneCard
+              key={`${milestone.index}-${milestone.evidenceVersion}-${milestone.evidenceHash}`}
+              client={client} progress={progress} milestone={milestone} details={proposal?.milestones[milestone.index]}
+              lookupReceipt={historyChecked} payment={activities.find((activity) => activity.kind === 'release' && activity.milestoneIndex === milestone.index)}>
+              {proposal && <Forecast campaignId={id} nonce={progress.nonce} milestone={milestone} address={address} wallet={wallet} connect={connect} />}
+            </MilestoneCard>)}</ol>
+          </section>
+          <section className="movement-section" aria-labelledby="movements-title" id="movimientos" tabIndex={-1}>
             <div><h2 id="movements-title">Movimientos en Solana</h2><a className="inline-link" href={explorer('address', id)} target="_blank" rel="noreferrer">Ver historial en Explorer <ExternalLink size={14} aria-hidden="true" /></a></div>
-            {historyError && <p className="field-help" role="status">{historyError}</p>}
-            {activities.length ? <ul className="movement-list">{activities.map((activity, index) => <Movement key={`${activity.signature}-${activity.kind}-${index}`} activity={activity} />)}</ul> : <p className="field-help">Los aportes, pagos y devoluciones confirmados aparecerán aquí.</p>}
+            {historyError && <p className="field-help" role="status">No pudimos {historyError === 'older' ? 'cargar los movimientos anteriores' : 'actualizar el historial'}.</p>}
+            {activities.length > 0 && <ul className="movement-list">{activities.map((activity) => <Movement key={`${activity.signature}-${activity.instructionIndex}`} activity={activity} />)}</ul>}
+            {!activities.length && !historyError && <p className="field-help" role="status">
+              {historyLoading ? 'Consultando los movimientos en Solana…' : 'Los movimientos finalizados aparecerán aquí.'}
+            </p>}
+            {hasOlderMovements && <button className="button button-secondary movement-more" type="button" disabled={!!historyLoading} onClick={() => { void loadMovements('older'); }}>
+              {historyLoading === 'older' ? 'Cargando…' : 'Cargar más movimientos'}
+            </button>}
+            {historyError === 'recent' && <button className="button button-secondary movement-more" type="button" disabled={!!historyLoading} onClick={() => { void loadMovements(); }}>
+              Reintentar
+            </button>}
           </section>
         </div>
         <aside className="campaign-sidebar" aria-label="Financiamiento y acciones">
@@ -331,13 +438,6 @@ function CampaignPage({ network, id, address, wallet, connect }: { network: Netw
             <dl className="funding-details"><div><dt>Pagado al equipo</dt><dd>{token(progress.paid)}</dd></div><div><dt>Devuelto</dt><dd>{token(progress.refunded)}</dd></div><div><dt>En la bóveda</dt><dd>{token(progress.contributed - progress.paid - progress.refunded)}</dd></div></dl>
             <p className="field-help">Cierre de recaudación el {formatDeadline(progress.fundingDeadline)}</p>
             <button type="button" className="button button-secondary copy-link" onClick={() => { void copyLink(); }}>{copied ? <Check size={17} aria-hidden="true" /> : <Link2 size={17} aria-hidden="true" />}{copied ? 'Enlace copiado' : 'Copiar enlace'}</button>
-          </section>
-          <section className="wallet-card">
-            <h2>Tu participación</h2>
-            {!address || !wallet ? <><p className="field-help">Conecta una wallet de Devnet para aportar o gestionar tu participación.</p><button type="button" className="button button-primary" onClick={connect}><Wallet size={17} aria-hidden="true" />Conectar wallet</button></>
-              : readFor === address ? <WalletActions progress={progress} address={address} wallet={wallet} campaignId={id} now={now} busy={busy || !!pending || !!readError} allowContribution={!!proposal && !proposalError} execute={execute} />
-              : <p className="field-help" role="status">Actualizando la participación de tu wallet.</p>}
-            {(notice || pending) && <div className={`notice transaction-notice notice-${notice?.tone || 'pending'}`} role="status">{notice?.text || 'Comprobando la firma pendiente.'} {(notice?.signature || pending?.signature) && <a href={explorer('tx', notice?.signature || pending!.signature)} target="_blank" rel="noreferrer">Ver firma</a>}</div>}
           </section>
           <section className="wallet-card roles-card">
             <h2>Responsables</h2><dl><div><dt>Equipo</dt><dd><a href={explorer('address', progress.creator)} target="_blank" rel="noreferrer" title={progress.creator}>{shortAddress(progress.creator)}</a></dd></div><div><dt>Revisor</dt><dd><a href={explorer('address', progress.reviewer)} target="_blank" rel="noreferrer" title={progress.reviewer}>{shortAddress(progress.reviewer)}</a></dd></div></dl>
@@ -353,9 +453,17 @@ function Status({ state }: { state: string }) {
   return <span className={`status status-${state}`}>{statusLabels[state] ?? 'En consulta'}</span>;
 }
 
-function MilestoneCard({ client, progress, milestone, details }: { client: Client; progress: Progress; milestone: Milestone; details?: CampaignProposal['milestones'][number] }) {
+function MilestoneCard({ client, progress, milestone, details, payment, lookupReceipt, children }: {
+  client: Client; progress: Progress; milestone: Milestone; details?: CampaignProposal['milestones'][number]; payment?: Activity; lookupReceipt: boolean; children?: ReactNode;
+}) {
   const [evidence, setEvidence] = useState<MilestoneEvidence | null>(null);
   const [error, setError] = useState(false);
+  const [evidenceRetry, retryEvidence] = useState(0);
+  const [receipt, setReceipt] = useState<Activity | null>(null);
+  const [receiptPending, setReceiptPending] = useState(true);
+  const [receiptRetry, retryReceipt] = useState(0);
+  const paid = milestone.status === 'paid';
+  const finalPayment = payment ?? receipt;
   const fingerprint = `${milestone.index}:${milestone.evidenceVersion}:${milestone.evidenceHash}:${milestone.evidenceUri}`;
   useEffect(() => {
     if (!milestone.evidenceVersion) return;
@@ -365,7 +473,15 @@ function MilestoneCard({ client, progress, milestone, details }: { client: Clien
     }).catch(() => { if (active) { setEvidence(null); setError(true); } });
     return () => { active = false; };
   // The fingerprint names the exact on-chain evidence revision.
-  }, [client, fingerprint]);
+  }, [client, fingerprint, evidenceRetry]);
+  useEffect(() => {
+    if (!paid || finalPayment || !lookupReceipt) return;
+    let active = true;
+    void readCampaignMilestoneReceipts(client, milestone.index).then((records) => {
+      if (active) setReceipt(records.find((record) => record.kind === 'release') ?? null);
+    }).catch(() => { if (active) setReceipt(null); }).finally(() => { if (active) setReceiptPending(false); });
+    return () => { active = false; };
+  }, [client, milestone.index, paid, finalPayment, lookupReceipt, receiptRetry]);
   const video = evidenceLink(evidence?.videoUrl ?? '');
   return (
     <li className="milestone-card">
@@ -375,8 +491,25 @@ function MilestoneCard({ client, progress, milestone, details }: { client: Clien
         {details && <><p>{details.deliverable}</p><p className="milestone-criteria"><strong>Criterio de aprobación</strong> {details.criteria}</p></>}
         {milestone.deadline > 0 && <p className="field-help">Plazo vigente hasta el {formatDeadline(milestone.deadline)}</p>}
         {milestone.status === 'pending' && progress.deliverySeconds >= 86400 && <p className="field-help">Entrega dentro de {Math.floor(progress.deliverySeconds / 86400)} días desde su activación.</p>}
-        {evidence && <div className="milestone-evidence"><strong>Evidencia de entrega</strong><p>{evidence.note}</p>{video && <video src={video} controls playsInline preload="metadata" aria-label={`Evidencia del hito ${milestone.index + 1}`} />}</div>}
-        {error && <p className="field-help">La evidencia registrada está pendiente de verificación.</p>}
+        {(milestone.evidenceVersion > 0 || paid) && <div className="milestone-proof">
+          {milestone.evidenceVersion > 0 && <div className="milestone-evidence">
+            <strong>Evidencia de entrega</strong>
+            {evidence ? <details className="evidence-details">
+              <summary>Ver evidencia verificada</summary>
+              <EvidenceText note={evidence.note} />
+              {video && <video src={video} controls playsInline preload="metadata" aria-label={`Evidencia del hito ${milestone.index + 1}`} />}
+            </details> : <p className="field-help" role="status">{error ? 'La evidencia registrada está pendiente de verificación.' : 'Verificando la evidencia registrada…'}</p>}
+            {error && <button className="text-button" type="button" onClick={() => { setError(false); retryEvidence((value) => value + 1); }}>Reintentar evidencia</button>}
+          </div>}
+          {paid && <div className="milestone-payment">
+            <strong>{token(finalPayment?.amount === undefined ? milestone.amount : BigInt(finalPayment.amount))} SPL pagados al equipo</strong>
+            {finalPayment ? <><p>Pago finalizado en Solana Devnet.</p><a className="inline-link" href={explorer('tx', finalPayment.signature)} target="_blank" rel="noreferrer"
+              aria-label={`Ver pago del hito ${milestone.index + 1} en Solana Explorer`}>Ver pago en Solana <ExternalLink size={14} aria-hidden="true" /></a></>
+              : <><p className="field-help" role="status">{receiptPending ? 'Buscando la firma finalizada…' : 'La firma del pago está pendiente de verificación.'}</p>
+                {!receiptPending && <button className="text-button" type="button" onClick={() => { setReceiptPending(true); retryReceipt((value) => value + 1); }}>Reintentar comprobante</button>}</>}
+          </div>}
+        </div>}
+        {children}
       </div>
       <div className="milestone-amount"><strong>{token(milestone.amount)}</strong><span>tokens</span></div>
     </li>
@@ -384,10 +517,15 @@ function MilestoneCard({ client, progress, milestone, details }: { client: Clien
 }
 
 function Movement({ activity }: { activity: Activity }) {
-  const movement = movementKinds[activity.kind as keyof typeof movementKinds];
-  if (!movement) return null;
+  const movement = movementKinds[activity.kind];
   const Icon = movement.icon;
+  const label = activity.milestoneIndex === undefined ? movement.label : `${movement.label} · Hito ${activity.milestoneIndex + 1}`;
   return (
-    <li className="movement"><span className={`activity-icon movement-${movement.tone}`}><Icon size={17} aria-hidden="true" /></span><div><strong>{movement.label}</strong>{activity.timestamp && <time dateTime={new Date(activity.timestamp * 1000).toISOString()}>{formatDeadline(activity.timestamp)}</time>}</div><span className="movement-amount">{activity.amount !== undefined && <>{movement.prefix}{token(BigInt(activity.amount))}</>}</span><a className="transaction-link" href={explorer('tx', activity.signature)} target="_blank" rel="noreferrer" aria-label={`Ver transacción de ${movement.label} en Explorer`}><ExternalLink size={16} aria-hidden="true" /></a></li>
+    <li className="movement">
+      <span className={`activity-icon movement-${movement.tone}`}><Icon size={17} aria-hidden="true" /></span>
+      <div><strong>{label}</strong>{activity.timestamp !== undefined && <time dateTime={new Date(activity.timestamp * 1000).toISOString()}>{formatDeadline(activity.timestamp)}</time>}</div>
+      <span className="movement-amount">{activity.amount !== undefined && <>{movement.prefix}{token(BigInt(activity.amount))}</>}</span>
+      <a className="transaction-link" href={explorer('tx', activity.signature)} target="_blank" rel="noreferrer" aria-label={`Ver transacción de ${label} en Explorer`}><ExternalLink size={16} aria-hidden="true" /></a>
+    </li>
   );
 }

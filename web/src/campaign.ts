@@ -1,8 +1,11 @@
 import { MAX_VIDEO_BYTES } from '../shared/proposal';
 
+export const exampleCampaign = 'DyVegP67jRmRyZ3xu8ZNHbhWN1rTXNGMusfgR2hHZieC';
+
 export type Activity = {
-  kind: string;
+  kind: 'publication' | 'contribution' | 'evidence' | 'approval' | 'release' | 'refund';
   signature: string;
+  instructionIndex: number;
   amount?: string;
   wallet?: string;
   milestoneIndex?: number;
@@ -36,6 +39,7 @@ export type Progress = {
   deliverySeconds: number;
   status: string;
   contributorCount: number;
+  claimedCount: number;
   milestones: [Milestone, Milestone];
   walletContribution: { amount: bigint; claimed: boolean } | null;
   walletBalance?: bigint;

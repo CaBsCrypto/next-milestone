@@ -2,6 +2,7 @@ import {
   parseMilestoneEvidence, serializeMilestoneEvidence, type MilestoneEvidence,
 } from '../shared/evidence.ts';
 import { MAX_VIDEO_BYTES, parseCampaignProposal, publicBlobUrl, serializeCampaignProposal, type CampaignProposal } from '../shared/proposal.ts';
+import type { ForecastChoice } from '../shared/forecast.ts';
 
 type WalletForUploads = {
   publicKey: { toBase58(): string } | null;
@@ -28,10 +29,10 @@ function walletAddress(wallet: WalletForUploads): string {
   return address;
 }
 
-async function authorize(wallet: WalletForUploads, scope: Record<string, string | number>, signal?: AbortSignal) {
+async function authorize(wallet: WalletForUploads, scope: Record<string, string | number>, signal?: AbortSignal, path = '/api/uploads') {
   if (!wallet.signMessage) throw new Error('Tu wallet debe admitir la firma de mensajes para publicar archivos.');
   const address = walletAddress(wallet);
-  const challenge = await postJson<Challenge>('/api/uploads', { type: 'challenge', scope: { ...scope, wallet: address } }, signal);
+  const challenge = await postJson<Challenge>(path, { type: 'challenge', scope: { ...scope, wallet: address } }, signal);
   if (!challenge.ticket || !challenge.message) throw new Error('No se pudo autorizar la publicación.');
   if (walletAddress(wallet) !== address) throw new Error('La wallet cambió durante la carga.');
   const signed = await wallet.signMessage(new TextEncoder().encode(challenge.message), 'utf8');
@@ -39,6 +40,12 @@ async function authorize(wallet: WalletForUploads, scope: Record<string, string 
   const signature = signed instanceof Uint8Array ? signed : signed.signature;
   if (signature.byteLength !== 64) throw new Error('La firma de la wallet no es válida.');
   return { authorization: { ticket: challenge.ticket, signature: btoa(String.fromCharCode(...signature)) } };
+}
+
+export async function recordForecast(wallet: WalletForUploads, scope: { campaignId: string; nonce: string; milestoneIndex: number; choice: ForecastChoice }) {
+  const path = '/api/pronosticos';
+  const { authorization } = await authorize(wallet, scope, undefined, path);
+  return postJson<{ choice: ForecastChoice }>(path, { type: 'record', authorization });
 }
 
 function uploadToStorage(location: string, file: File, { signal, onProgress }: UploadOptions): Promise<string> {

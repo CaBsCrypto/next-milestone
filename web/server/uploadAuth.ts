@@ -18,7 +18,8 @@ export type DocumentScope = CampaignIdentity & (
   | { operation: 'publish-proposal'; sha256: string }
   | { operation: 'publish-evidence'; milestoneIndex: number; sha256: string }
 );
-export type Scope = UploadScope | DocumentScope;
+export type ForecastScope = CampaignIdentity & { operation: 'forecast'; milestoneIndex: number; choice: 'yes' | 'no' };
+export type Scope = UploadScope | DocumentScope | ForecastScope;
 type ChallengeClaims = { scope: Scope; origin: string; id: string; expiresAt: number };
 
 const operationLabels: Record<Scope['operation'], string> = {
@@ -26,6 +27,7 @@ const operationLabels: Record<Scope['operation'], string> = {
   'upload-evidence': 'Subir un video de evidencia público',
   'publish-proposal': 'Guardar una propuesta pública',
   'publish-evidence': 'Guardar evidencia pública',
+  forecast: 'Registrar un pronóstico de prueba',
 };
 
 export class ApiError extends Error {
@@ -44,7 +46,7 @@ export function asObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function asAddress(value: unknown): string {
+export function asAddress(value: unknown): string {
   if (typeof value !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value)) {
     throw new ApiError(400, 'La dirección de Solana no es válida.');
   }
@@ -56,7 +58,7 @@ function asAddress(value: unknown): string {
 }
 
 export function parseScope(value: unknown): Scope {
-  const { operation, wallet, campaignId, nonce, milestoneIndex, sha256 } = asObject(value);
+  const { operation, wallet, campaignId, nonce, milestoneIndex, sha256, choice } = asObject(value);
   if (typeof nonce !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(nonce) || BigInt(nonce) > MAX_U64) {
     throw new ApiError(400, 'El identificador de publicación no es válido.');
   }
@@ -70,6 +72,9 @@ export function parseScope(value: unknown): Scope {
       return { ...identity, operation, sha256: parseHash(sha256) };
     case 'publish-evidence':
       return { ...identity, operation, milestoneIndex: parseMilestoneIndex(milestoneIndex), sha256: parseHash(sha256) };
+    case 'forecast':
+      if (choice !== 'yes' && choice !== 'no') throw new ApiError(400, 'Elige Sí o No.');
+      return { ...identity, operation, milestoneIndex: parseMilestoneIndex(milestoneIndex), choice };
     default:
       throw new ApiError(400, 'La operación de carga no es válida.');
   }
@@ -106,6 +111,10 @@ export function campaignProgramId(): PublicKey {
 
 export function verifyCampaignAddress(scope: Scope, programId = campaignProgramId()): void {
   const wallet = new PublicKey(scope.wallet);
+  if (scope.operation === 'forecast') {
+    if (!PublicKey.isOnCurve(wallet.toBytes())) throw new ApiError(403, 'Usa una wallet que pueda firmar.');
+    return;
+  }
   const campaign = campaignAddress(programId, wallet, BigInt(scope.nonce));
   if (!PublicKey.isOnCurve(wallet.toBytes()) || campaign.toBase58() !== scope.campaignId) {
     throw new ApiError(403, 'La wallet no corresponde a la campaña indicada.');
@@ -114,7 +123,7 @@ export function verifyCampaignAddress(scope: Scope, programId = campaignProgramI
 
 let devnet: { connection: Connection; verified: Promise<void> } | undefined;
 
-async function getDevnet(): Promise<Connection> {
+export async function getDevnet(): Promise<Connection> {
   if (!devnet) {
     const connection = new Connection(process.env.VITE_SOLANA_RPC_URL || 'https://api.devnet.solana.com', 'confirmed');
     devnet = {
@@ -165,7 +174,9 @@ function signTicket(encoded: string, secret: Buffer): Buffer {
 
 function challengeMessage(claims: ChallengeClaims): string {
   const { scope, origin, id, expiresAt } = claims;
-  const authorization = isUploadScope(scope) ? mediaPath(scope, id) : `SHA-256 ${scope.sha256}`;
+  const authorization = scope.operation === 'forecast'
+    ? `Hito ${scope.milestoneIndex + 1} · ${scope.choice === 'yes' ? 'Sí' : 'No'} · puntos de prueba`
+    : isUploadScope(scope) ? mediaPath(scope, id) : `SHA-256 ${scope.sha256}`;
   return [
     'Next Milestone · Solana Devnet',
     `Sitio: ${origin}`,

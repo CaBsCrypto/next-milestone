@@ -19,19 +19,28 @@
     "buffer": "6.0.3",
     "lucide-react": "0.548.0",
     "react": "19.2.0",
-    "react-dom": "19.2.0"
+    "react-dom": "19.2.0",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@types/node": "24.19.2",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",
+    "@types/three": "0.187.0",
     "@vitejs/plugin-react": "5.1.1",
     "typescript": "5.9.3",
     "vite": "7.3.8"
   },
   "overrides": {
-    "@solana/web3.js": { "jayson": "5.0.0", "rpc-websockets": "9.3.8" },
-    "@anchor-lang/core": { "toml": "5.0.1" },
-    "rpc-websockets": { "uuid": "11.1.1" }
+    "@solana/web3.js": {
+      "jayson": "5.0.0",
+      "rpc-websockets": "9.3.8"
+    },
+    "@anchor-lang/core": {
+      "toml": "5.0.1"
+    },
+    "rpc-websockets": {
+      "uuid": "11.1.1"
+    }
   }
 }

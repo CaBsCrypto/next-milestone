@@ -1,8 +1,9 @@
-import { BN, BorshInstructionCoder, type Idl, Program, type Provider, utils } from '@anchor-lang/core';
-import { Connection, PublicKey, SystemProgram, Transaction, type VersionedTransactionResponse } from '@solana/web3.js';
+import { BN, type Idl, Program, type Provider, utils } from '@anchor-lang/core';
+import { Connection, PublicKey, SystemProgram, Transaction, type Commitment } from '@solana/web3.js';
 import { parseMilestoneEvidence } from '../shared/evidence';
 import { campaignAddress, MAX_PROPOSAL_BYTES, MAX_WINDOW_SECONDS, parseCampaignProposal, publicBlobUrl } from '../shared/proposal';
-import type { Activity, Milestone, Progress } from './campaign';
+import { readActivityPage, readMilestoneReceipts, type ActivityCursor, type ActivityPage } from './activity';
+import type { Milestone, Progress } from './campaign';
 import { ASSOCIATED_TOKEN_PROGRAM_ID, associatedTokenAddress, TOKEN_PROGRAM_ID } from './tokenAddress';
 
 export type BrowserWallet = {
@@ -66,6 +67,7 @@ type CampaignAccount = {
   refundSnapshot: BN;
   fundingDeadline: BN;
   contributorCount: number;
+  claimedCount: number;
 };
 type MilestoneAccount = {
   campaign: PublicKey;
@@ -83,10 +85,10 @@ type MilestoneAccount = {
 type ContributionAccount = { amount: BN; claimed: boolean };
 type CampaignProposalAccount = { campaign: PublicKey; sha256: number[]; uri: string };
 type Accounts = {
-  campaign: { fetch(key: PublicKey): Promise<CampaignAccount> };
-  milestone: { fetchMultiple(keys: PublicKey[]): Promise<(MilestoneAccount | null)[]> };
+  campaign: { fetch(key: PublicKey, commitment?: Commitment): Promise<CampaignAccount> };
+  milestone: { fetchMultiple(keys: PublicKey[], commitment?: Commitment): Promise<(MilestoneAccount | null)[]> };
   contribution: { fetchNullable(key: PublicKey): Promise<ContributionAccount | null> };
-  campaignProposal: { fetchNullable(key: PublicKey): Promise<CampaignProposalAccount | null> };
+  campaignProposal: { fetchNullable(key: PublicKey, commitment?: Commitment): Promise<CampaignProposalAccount | null> };
 };
 type Methods = Record<string, (...args: unknown[]) => {
   accountsStrict(accounts: Record<string, PublicKey | null>): { transaction(): Promise<Transaction> };
@@ -150,7 +152,7 @@ export function deriveCampaign(network: Network, creator: string, nonce: bigint)
   return campaignAddress(network.programId, new PublicKey(creator), nonce).toBase58();
 }
 
-function verifyDevnet(client: Network) {
+export function verifyDevnet(client: Network) {
   client.devnetCheck ??= client.connection.getGenesisHash().then((genesisHash) => {
     if (genesisHash !== SOLANA_DEVNET_GENESIS_HASH) throw new Error('El RPC configurado no corresponde a Solana Devnet.');
   }).catch((error: unknown) => {
@@ -186,13 +188,13 @@ function normalizeMilestone(raw: MilestoneAccount): Milestone {
   };
 }
 
-export async function readProgress(client: Client, walletAddress?: string): Promise<Progress> {
+export async function readProgress(client: Client, walletAddress?: string, commitment?: Commitment): Promise<Progress> {
   await verifyDevnet(client);
   const accounts = client.program.account as unknown as Accounts;
   const owner = walletAddress ? new PublicKey(walletAddress) : null;
   const [campaign, milestones, contribution, walletTokenAccount] = await Promise.all([
-    accounts.campaign.fetch(client.campaign),
-    accounts.milestone.fetchMultiple(client.milestones),
+    accounts.campaign.fetch(client.campaign, commitment),
+    accounts.milestone.fetchMultiple(client.milestones, commitment),
     owner ? accounts.contribution.fetchNullable(contributionKey(client, owner)) : null,
     owner ? client.connection.getAccountInfo(associatedTokenAddress(client.mint, owner)).catch(() => undefined) : undefined,
   ]);
@@ -217,6 +219,7 @@ export async function readProgress(client: Client, walletAddress?: string): Prom
     deliverySeconds: campaign.windows.evidence.toNumber(),
     status: status(campaign.status),
     contributorCount: Number(campaign.contributorCount),
+    claimedCount: Number(campaign.claimedCount),
     milestones: [normalizeMilestone(first), normalizeMilestone(second)],
     walletContribution: contribution ? { amount: asBigInt(contribution.amount), claimed: contribution.claimed } : null,
     walletBalance: walletTokenAccount?.owner.equals(TOKEN_PROGRAM_ID) && walletTokenAccount.data.length >= 72
@@ -250,10 +253,10 @@ async function verifiedPublicDocument(uri: string, expectedHash: string): Promis
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents)) as unknown;
 }
 
-export async function readProposal(client: Client, progress: Progress) {
+export async function readProposal(client: Client, progress: Progress, commitment?: Commitment) {
   await verifyDevnet(client);
   const accounts = client.program.account as unknown as Accounts;
-  const registered = await accounts.campaignProposal.fetchNullable(findAddress(client, 'proposal', client.campaign));
+  const registered = await accounts.campaignProposal.fetchNullable(findAddress(client, 'proposal', client.campaign), commitment);
   if (!registered?.campaign.equals(client.campaign)) throw new Error('Esta campaña aún no tiene una propuesta registrada.');
   const proposal = parseCampaignProposal(await verifiedPublicDocument(registered.uri, fromHash(registered.sha256)));
   if (proposal.campaignId !== client.campaign.toBase58() || proposal.creator !== progress.creator
@@ -274,54 +277,40 @@ export async function readEvidence(client: Client, progress: Progress, milestone
   return document;
 }
 
-function vaultDebits(response: VersionedTransactionResponse, outerIndex: number, vaultIndex: number, tokenIndex: number) {
-  if (!response.meta?.innerInstructions) return undefined;
-  const inner = response.meta?.innerInstructions?.find((entry) => entry.index === outerIndex);
-  let amount = 0n;
-  for (const transfer of inner?.instructions ?? []) {
-    if (transfer.programIdIndex !== tokenIndex || transfer.accounts[0] !== vaultIndex) continue;
-    const data = Buffer.from(utils.bytes.bs58.decode(transfer.data));
-    if (data.length === 10 && data[0] === 12) amount += data.readBigUInt64LE(1); // SPL TransferChecked
+export async function readActivity(client: Client, cursor: ActivityCursor = {}) {
+  if (!import.meta.env.DEV) {
+    const params = new URLSearchParams({ campaign: client.campaign.toBase58() });
+    if (cursor.before) params.set('before', cursor.before);
+    if (cursor.until) params.set('until', cursor.until);
+    const response = await fetch(`/api/movimientos?${params}`, { signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) throw new Error('No pudimos consultar los movimientos finalizados.');
+    return await response.json() as ActivityPage;
   }
-  return amount.toString();
-}
-
-function transactionActivity(client: Client, coder: BorshInstructionCoder, signature: string, response: VersionedTransactionResponse) {
-  const message = response.transaction.message;
-  const keys = message.getAccountKeys({ accountKeysFromLookups: response.meta?.loadedAddresses });
-  const findKey = (key: PublicKey) => keys.keySegments().flat().findIndex((candidate) => candidate.equals(key));
-  const vaultIndex = findKey(client.vault);
-  const tokenIndex = findKey(TOKEN_PROGRAM_ID);
-  return message.compiledInstructions.flatMap((instruction, index): Activity[] => {
-    if (!keys.get(instruction.programIdIndex)?.equals(client.programId)
-      || !keys.get(instruction.accountKeyIndexes[1])?.equals(client.campaign)) return [];
-    const decoded = coder.decode(Buffer.from(instruction.data));
-    if (!decoded) return [];
-    const data = decoded.data as { amount?: BN; index?: number };
-    const common = { signature, timestamp: response.blockTime ?? undefined, milestoneIndex: data.index };
-    const wallet = keys.get(instruction.accountKeyIndexes[0])?.toBase58();
-    switch (decoded.name.replaceAll('_', '').toLowerCase()) {
-      case 'contribute':
-        return [{ ...common, kind: 'contribution', wallet, amount: data.amount?.toString() }];
-      case 'releasemilestone':
-        return [{ ...common, kind: 'release', wallet: keys.get(instruction.accountKeyIndexes[4])?.toBase58(),
-          amount: vaultDebits(response, index, vaultIndex, tokenIndex) }];
-      case 'claimrefund':
-        return [{ ...common, kind: 'refund', wallet, amount: vaultDebits(response, index, vaultIndex, tokenIndex) }];
-      default:
-        return [];
-    }
-  });
-}
-
-export async function readActivity(client: Client): Promise<Activity[]> {
   await verifyDevnet(client);
-  const history = await client.connection.getSignaturesForAddress(client.campaign, { limit: 24 }, 'confirmed');
-  const signatures = history.filter((entry) => !entry.err).map((entry) => entry.signature);
-  if (!signatures.length) return [];
-  const transactions = await client.connection.getTransactions(signatures, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
-  const coder = new BorshInstructionCoder(client.program.idl);
-  return transactions.flatMap((transaction, index) => transaction ? transactionActivity(client, coder, signatures[index], transaction) : []);
+  return readActivityPage(client.connection, { ...client, idl: client.program.idl }, cursor);
+}
+
+export async function readCampaignMilestoneReceipts(client: Client, index: number) {
+  await verifyDevnet(client);
+  return readMilestoneReceipts(client.connection, { ...client, idl: client.program.idl }, client.milestones[index], index);
+}
+
+export async function readPortfolioCampaigns(network: Network, owner: string) {
+  return readCampaignAddresses(network, new PublicKey(owner));
+}
+
+export async function readCampaignAddresses(network: Network, creator?: PublicKey) {
+  await verifyDevnet(network);
+  const account = network.program.idl.accounts?.find(({ name }) => name === 'campaign');
+  if (!account) throw new Error('La interfaz de campañas no está disponible.');
+  const rows = await network.connection.getProgramAccounts(network.programId, {
+    commitment: 'finalized', dataSlice: { offset: 0, length: 0 },
+    filters: [
+      { memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Buffer.from(account.discriminator)) } },
+      ...(creator ? [{ memcmp: { offset: account.discriminator.length, bytes: creator.toBase58() } }] : []),
+    ],
+  });
+  return rows.map((row) => row.pubkey.toBase58());
 }
 
 function prepareTransaction(client: Client, signer: PublicKey, progress: Progress, action: Action) {

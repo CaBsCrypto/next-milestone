@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import anchor from "@anchor-lang/core";
 import { createMint, transfer } from "@solana/spl-token";
 import {
   advance,
   approve,
   approveAndRelease,
   balance,
+  call,
   campaignState,
   cancelDispute,
   claim,
@@ -17,12 +19,14 @@ import {
   finalize,
   makeFixture,
   manifestEntry,
+  milestoneAccounts,
   milestoneState,
   openDispute,
   ownerAta,
   proposalState,
   publishProposal,
   release,
+  variant,
   waitForClock,
 } from "./chain.mjs";
 
@@ -210,6 +214,9 @@ async function completedCampaign(world, evidenceBaseUrl) {
   await collect(fixture, [600n, 400n]);
   await finalize(fixture);
   await releaseApproved(fixture, 0, evidenceBaseUrl, false);
+  statusIs(await milestoneState(fixture, 0), "paid");
+  statusIs(await milestoneState(fixture, 1), "executing");
+  assert.equal(await balance(fixture, fixture.vault), 700n);
   await releaseApproved(fixture, 1, evidenceBaseUrl, false);
   statusIs(await campaignState(fixture), "completed");
   await assertRejected(() => claim(fixture, 0, 0n), "Refund after full payment", "WrongState");
@@ -254,28 +261,118 @@ async function proposalPublication(world) {
   assert.equal(await world.connection.getAccountInfo(invalid.proposal, commitment), null);
 }
 
-export async function localAcceptance(world, evidenceBaseUrl) {
+async function startSecondMilestone(world, evidenceBaseUrl, arbitration = false) {
+  const fixture = await start(world, true, {
+    arbitration, windows: { ...localWindows, evidence: 24, review: 24, grace: 16, resolution: 24 },
+  });
+  await collect(fixture, [600n, 400n]);
+  await finalize(fixture);
+  await releaseApproved(fixture, 0, evidenceBaseUrl, false);
+  statusIs(await milestoneState(fixture, 1), "executing");
+  return fixture;
+}
+
+async function correctedSecondMilestone(world, evidenceBaseUrl) {
+  const fixture = await startSecondMilestone(world, evidenceBaseUrl);
+  const accounts = milestoneAccounts(fixture, 1);
+  const requestGrace = (version) => call(fixture, "reviewMilestone", [1, version, variant("requestGrace")],
+    { ...accounts, reviewer: fixture.reviewer.publicKey }, fixture.reviewer);
+  await evidence(fixture, 1, evidenceBaseUrl);
+  await requestGrace(1);
+  statusIs(await milestoneState(fixture, 1), "grace");
+  await evidence(fixture, 1, evidenceBaseUrl, fixture.payer, "hito-2-correccion.json");
+  const revised = await milestoneState(fixture, 1);
+  statusIs(revised, "review");
+  assert.equal(revised.evidenceVersion, 2);
+  await assertRejected(() => approveAndRelease(fixture, 1, 1), "Stale second milestone evidence", "StaleEvidence");
+  await assertRejected(() => requestGrace(2), "Second grace request", "GraceAlreadyUsed");
+  assert.equal(await balance(fixture, fixture.vault), 700n);
+  await approveAndRelease(fixture, 1, 2);
+  statusIs(await campaignState(fixture), "completed");
+  assert.equal(await balance(fixture, fixture.vault), 0n);
+  await assertLedger(fixture, 1_000n, 1_000n, 0n, 0n);
+}
+
+async function arbitrationResolution(world, evidenceBaseUrl, requestCorrection) {
+  const fixture = await startSecondMilestone(world, evidenceBaseUrl, true);
+  const accounts = milestoneAccounts(fixture, 1);
+  const resolve = (version, decision) => call(fixture, "resolveDispute", [1, version, variant(decision)],
+    { ...accounts, arbitrator: fixture.arbitrator.publicKey }, fixture.arbitrator);
+  await evidence(fixture, 1, evidenceBaseUrl);
+  await approve(fixture, 1);
+  statusIs(await milestoneState(fixture, 1), "objection");
+  await openDispute(fixture, 1);
+  statusIs(await milestoneState(fixture, 1), "resolving");
+
+  const contributor = fixture.contributors[1];
+  const hash = createHash("sha256").update("Technical dispute evidence").digest();
+  const signature = await call(fixture, "appendDisputeEvidence",
+    [1, [...hash], new URL("hito-2.json", evidenceBaseUrl).href],
+    { ...accounts, contributor: contributor.publicKey, contribution: fixture.contributions[1] }, contributor);
+  const transaction = await fixture.connection.getTransaction(signature, { commitment });
+  assert.ok(transaction?.meta?.logMessages);
+  const events = [...new anchor.EventParser(fixture.program.programId, fixture.program.coder)
+    .parseLogs(transaction.meta.logMessages)];
+  assert.ok(events.some(({ data }) => data.contributor.equals(contributor.publicKey) && data.index === 1));
+
+  if (requestCorrection) {
+    await resolve(1, "requestGrace");
+    statusIs(await milestoneState(fixture, 1), "grace");
+    await evidence(fixture, 1, evidenceBaseUrl, fixture.payer, "hito-2-correccion.json");
+    statusIs(await milestoneState(fixture, 1), "resolving");
+    await assertRejected(() => resolve(1, "release"), "Stale arbitration decision", "StaleEvidence");
+  }
+  await resolve(requestCorrection ? 2 : 1, "release");
+  statusIs(await milestoneState(fixture, 1), "payable");
+  await release(fixture, 1);
+  statusIs(await campaignState(fixture), "completed");
+  assert.equal(await balance(fixture, fixture.vault), 0n);
+  await assertLedger(fixture, 1_000n, 1_000n, 0n, 0n);
+}
+
+export const localScenarioGroups = ["recaudacion", "cierre", "subsanacion", "vencimiento", "arbitraje", "devoluciones"];
+
+export async function localAcceptance(world, evidenceBaseUrl, selected) {
   const options = { local: true, evidenceBaseUrl };
-  await proposalPublication(world);
-  console.log("PASS · atomic and immutable proposal publication with creator and funding checks");
-  await cancelledCase(world, { ...options, order: [0, 1], negativeTests: true });
-  console.log("PASS · expiry and claims A → B, rejection of invalid money and roles");
-  await cancelledCase(world, { ...options, order: [1, 0] });
-  console.log("PASS · expiry and claims B → A with identical amounts");
-  await failedFunding(world);
-  console.log("PASS · missed target and full refund");
-  await completedCampaign(world, evidenceBaseUrl);
-  console.log("PASS · both milestones approved and paid atomically, no refund");
-  await cancelledCase(world, {
-    ...options, order: [1, 0], contributors: [333n, 667n], refunds: [233n, 466n], surplus: 13n,
-  });
-  console.log("PASS · whole-token rounding and exclusion of out-of-band tokens");
-  await cancelledCase(world, { ...options, order: [0, 1], dispute: true, negativeTests: true });
-  console.log("PASS · objection freezes payment, arbitrator cancels");
-  await cancelledCase(world, {
-    ...options, order: [1, 0], dispute: true, reviewerSilence: true, silence: true,
-  });
-  console.log("PASS · reviewer silence escalates, arbitrator silence expires into refunds");
-  await cancelledCase(world, { ...options, order: [0, 1], reviewerSilence: true });
-  console.log("PASS · reviewer silence without arbitration authorizes refunds");
+  const runs = {
+    recaudacion: [
+      ["Atomic and immutable proposal", () => proposalPublication(world)],
+      ["600 + 400 activates the first milestone", async () => {
+        const fixture = await start(world, true);
+        await collect(fixture, [600n, 400n]);
+        await finalize(fixture);
+        statusIs(await campaignState(fixture), "active");
+        statusIs(await milestoneState(fixture, 0), "executing");
+        statusIs(await milestoneState(fixture, 1), "pending");
+      }],
+      ["Missed target and full refund", () => failedFunding(world)],
+    ],
+    cierre: [["Both milestones paid atomically", () => completedCampaign(world, evidenceBaseUrl)]],
+    subsanacion: [["Corrected version required and grace usable once", () => correctedSecondMilestone(world, evidenceBaseUrl)]],
+    vencimiento: [
+      ["Delivery expires into grace, then refunds", () => cancelledCase(world, { ...options, order: [0, 1], negativeTests: true })],
+      ["Reviewer silence without arbitration authorizes refunds", () => cancelledCase(world, { ...options, order: [0, 1], reviewerSilence: true })],
+    ],
+    arbitraje: [
+      ["Contributor evidence and arbitrator releases", () => arbitrationResolution(world, evidenceBaseUrl, false)],
+      ["Arbitrator requests correction and verifies the new evidence", () => arbitrationResolution(world, evidenceBaseUrl, true)],
+      ["Objection freezes payment, arbitrator cancels", () => cancelledCase(world, { ...options, order: [0, 1], dispute: true, negativeTests: true })],
+      ["Reviewer and arbitrator silence expires into refunds", () => cancelledCase(world, {
+        ...options, order: [1, 0], dispute: true, reviewerSilence: true, silence: true,
+      })],
+    ],
+    devoluciones: [
+      ["Refunds A → B with duplicate claim protection", () => cancelledCase(world, { ...options, order: [0, 1], negativeTests: true })],
+      ["Refunds B → A with identical amounts", () => cancelledCase(world, { ...options, order: [1, 0] })],
+      ["Whole-token rounding and out-of-band tokens", () => cancelledCase(world, {
+        ...options, order: [1, 0], contributors: [333n, 667n], refunds: [233n, 466n], surplus: 13n,
+      })],
+    ],
+  };
+  for (const group of selected ? [selected] : localScenarioGroups) {
+    for (const [label, run] of runs[group]) {
+      await run();
+      console.log(`PASS · ${group} · ${label}`);
+    }
+  }
 }

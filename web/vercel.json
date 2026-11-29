@@ -2,7 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
   "rewrites": [
+    { "source": "/piloto", "destination": "/index.html" },
     { "source": "/crear", "destination": "/index.html" },
+    { "source": "/ideas", "destination": "/index.html" },
+    { "source": "/portafolio", "destination": "/index.html" },
+    { "source": "/portafolio/:owner", "destination": "/index.html" },
+    { "source": "/campanas", "destination": "/index.html" },
     { "source": "/campanas/:address", "destination": "/index.html" }
   ]
 }

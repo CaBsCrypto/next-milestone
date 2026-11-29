@@ -29,7 +29,7 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
     const remainder = progress.target - progress.contributed;
     const canFinalize = now >= progress.fundingDeadline || remainder === 0n;
     const parsed = /^\d{1,20}$/.test(amount) ? BigInt(amount) : 0n;
-    const validAmount = parsed > 0n && parsed <= remainder && (progress.walletBalance === undefined || parsed <= progress.walletBalance);
+    const validAmount = parsed > 0n && parsed <= remainder && progress.walletBalance !== undefined && parsed <= progress.walletBalance;
     return (
       <div className="wallet-fields">
         {label}
@@ -38,6 +38,10 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
             <label className="field">Aporte en tokens de prueba<input inputMode="numeric" pattern="[0-9]+" value={amount} onChange={(event) => setAmount(event.target.value)} maxLength={20} required /></label>
             <p className="field-help">Faltan {token(remainder)} tokens para la meta.</p>
             {progress.walletBalance !== undefined && <p className="field-help">Saldo de tu wallet {token(progress.walletBalance)} tokens de prueba.</p>}
+            {progress.walletBalance === undefined && <p className="field-help" role="status">Saldo sin verificar. Usa Actualizar estado antes de firmar.</p>}
+            {parsed > remainder && <p className="field-help">El aporte supera lo que falta para la meta.</p>}
+            {progress.walletBalance !== undefined && parsed > progress.walletBalance && <p className="field-help">Te faltan {token(parsed - progress.walletBalance)} tokens de prueba para ese aporte.</p>}
+            {validAmount && <p className="field-help">Vas a aportar <strong>{token(parsed)} tokens</strong>. Después faltarán {token(remainder - parsed)} para la meta.</p>}
             <button className={primary} type="submit" disabled={busy || !validAmount}>Aportar al proyecto</button>
           </form> : <p className="field-help">Podrás aportar cuando se verifique la propuesta de esta campaña.</p>}
       </div>
@@ -67,6 +71,7 @@ export function WalletActions({ progress, address, wallet, campaignId, now, busy
         : expired ? <button className={primary} type="button" disabled={busy} onClick={() => submit({ kind: 'advance', index })}>Aplicar vencimiento</button>
         : (status === 'executing' || status === 'grace') && role === 'Equipo creador' ? <EvidenceForm key={`${index}-${status}-${evidenceVersion}`} wallet={wallet} campaignId={campaignId} progress={progress} milestone={milestone} busy={busy} execute={execute} />
         : status === 'review' && role === 'Revisor' ? <div className="action-stack">
+          <p className="field-help">Evidencia v{evidenceVersion} · Hito {index + 1} · {token(milestone.amount)} tokens</p>
           {link && <a href={link} className="inline-link" target="_blank" rel="noreferrer">Consultar evidencia registrada</a>}
           <button className={primary} type="button" disabled={busy} onClick={() => submit(progress.arbitrator
             ? { kind: 'review', index, version: evidenceVersion, decision: 'approve' }

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { clusterApiUrl, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import { commitment, devnetGenesis, newWorld, readTestWallet } from "./chain.mjs";
-import { cancelledCase, localAcceptance } from "./scenarios.mjs";
+import { cancelledCase, localAcceptance, localScenarioGroups } from "./scenarios.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const defaultIdl = join(root, "target/idl/next_milestone.json");
@@ -27,6 +27,7 @@ const { values } = parseArgs({
     "public-idl": { type: "string" },
     "evidence-base": { type: "string" },
     "include-dispute": { type: "boolean" },
+    scenario: { type: "string" },
     help: { type: "boolean" },
   },
 });
@@ -168,8 +169,9 @@ async function testLocal(idl) {
     const blockhash = await connection.getLatestBlockhash(commitment);
     const confirmation = await connection.confirmTransaction({ signature, ...blockhash }, commitment);
     assert.equal(confirmation.value.err, null, "Local test airdrop");
-    const world = await newWorld(connection, idl, payer);
-    await localAcceptance(world, evidenceUrl(values["evidence-base"] ?? "http://127.0.0.1:4173/evidence/"));
+    // The full suite creates multiple rent-exempt contribution accounts per wallet.
+    const world = await newWorld(connection, idl, payer, undefined, LAMPORTS_PER_SOL / 20);
+    await localAcceptance(world, evidenceUrl(values["evidence-base"] ?? "http://127.0.0.1:4173/evidence/"), values.scenario);
   } finally {
     // web3.js closes idle signature subscriptions after 500 ms. Keep the
     // validator available until the connection can close without reconnecting.
@@ -180,11 +182,15 @@ async function testLocal(idl) {
 
 async function main() {
   if (values.help) {
-    console.log("test:local [--idl FILE] [--program FILE] [--rpc EXISTING_LOOPBACK_RPC]");
+    console.log(`test:local [--scenario ${localScenarioGroups.join("|")}] [--idl FILE] [--program FILE] [--rpc EXISTING_LOOPBACK_RPC]`);
     console.log("seed:devnet --wallet FILE --evidence-base HTTPS_URL [--mint TEST_MINT] [--rpc DEVNET_RPC] [--include-dispute] [--manifest FILE] [--public-idl FILE]");
     return;
   }
   assert.ok(mode === "devnet" || mode === "local", "Choose local or devnet mode");
+  if (values.scenario !== undefined) {
+    assert.ok(mode === "local" && localScenarioGroups.includes(values.scenario),
+      `--scenario is for local tests. Choose ${localScenarioGroups.join(", ")}.`);
+  }
   const idl = await json(values.idl ? resolve(values.idl) : defaultIdl);
   if (mode === "devnet") {
     await seedDevnet(idl);

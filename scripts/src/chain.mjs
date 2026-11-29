@@ -71,7 +71,7 @@ export async function requireTestMint(connection, mint, authority) {
   );
 }
 
-export async function newWorld(connection, idl, payer, existingMint) {
+export async function newWorld(connection, idl, payer, existingMint, contributorLamports = LAMPORTS_PER_SOL / 50) {
   const program = new Program(idl, { connection });
   const onChainProgram = await connection.getAccountInfo(program.programId, commitment);
   assert.ok(onChainProgram?.executable, "IDL program is not executable at this RPC");
@@ -83,7 +83,7 @@ export async function newWorld(connection, idl, payer, existingMint) {
   const contributorFunding = contributors.map(({ publicKey }) => SystemProgram.transfer({
     fromPubkey: payer.publicKey,
     toPubkey: publicKey,
-    lamports: LAMPORTS_PER_SOL / 50,
+    lamports: contributorLamports,
   }));
   await sendAndConfirmTransaction(
     connection, new Transaction().add(...contributorFunding), [payer], { commitment },
@@ -231,8 +231,7 @@ export function milestoneAccounts(fixture, index) {
   return { campaign: fixture.campaign, milestone: fixture.milestones[index] };
 }
 
-export async function evidence(fixture, index, baseUrl, signer = fixture.payer) {
-  const filename = `hito-${index + 1}.json`;
+export async function evidence(fixture, index, baseUrl, signer = fixture.payer, filename = `hito-${index + 1}.json`) {
   const uri = new URL(filename, baseUrl).href;
   const data = fixture.evidenceBytes?.get(filename)
     ?? await readFile(new URL(`../fixtures/${filename}`, import.meta.url));
@@ -252,8 +251,8 @@ export async function approve(fixture, index, signer = fixture.reviewer) {
   note(fixture, "approval", signature, { milestoneIndex: index });
 }
 
-export async function approveAndRelease(fixture, index) {
-  const review = await instruction(fixture, "reviewMilestone", [index, 1, variant("approve")], {
+export async function approveAndRelease(fixture, index, version = 1) {
+  const review = await instruction(fixture, "reviewMilestone", [index, version, variant("approve")], {
     reviewer: fixture.reviewer.publicKey,
     ...milestoneAccounts(fixture, index),
   });
